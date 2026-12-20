@@ -1,5 +1,8 @@
 import logging
 import socket
+import struct
+import time
+from collections import deque
 from io import BytesIO
 from typing import Union, List
 
@@ -9,7 +12,7 @@ from myesp_tool.rpc import utils
 from myesp_tool.rpc.constants import RPC_MSG_MAGIC, RPC_MSG_VERSION, RPCMsgType, CONFIG_NS_MAX_SIZE, \
     CONFIG_KEY_MAX_SIZE, ConfigValType
 from myesp_tool.rpc.crc import esp_crc16_le
-from myesp_tool.rpc.exceptions import RPCInvalidPktError, RPCIncompletePktError, RPCTimeoutError
+from myesp_tool.rpc.exceptions import RPCInvalidPktError, RPCIncompletePktError, RPCTimeoutError, RPCAbortedError
 from myesp_tool.rpc.protobuffer import ProtoBuffer, PB_LITTLEENDIAN
 
 LOG = logging.getLogger(__name__)
@@ -132,6 +135,10 @@ class RPCMessage(object):
 
 
 class GatewaySerialRPC(object):
+    HEADER_SIZE = 7  # magic(2) + version(2) + mtype(1) + payload_len(2)
+    MAGIC_BYTES = struct.pack("<H", RPC_MSG_MAGIC)  # 帧头 F2 1F
+    READ_POLL_INTERVAL = 0.1  # 阻塞读分片间隔（秒）：保证 abort_check 及时生效，且不增加明显延迟
+
     def __init__(self, port, baudrate=115200, bytesize=serial.EIGHTBITS,
                  parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE, timeout=10):
         self.port = port
@@ -142,7 +149,11 @@ class GatewaySerialRPC(object):
         self.serial.parity = parity
         self.serial.stopbits = stopbits
         self.serial.timeout = timeout
+        self.timeout = timeout
         self.is_connected = False
+        self._rbuf = bytearray()  # 已读出尚未成帧的字节
+        self._pending = deque()   # read_message 分流出的 PUB 帧，等待 poll() 取走
+        self.abort_check = None   # 可选回调() -> bool：返回 True 时 _fill 立即中止阻塞读（工作线程协作取消用）
 
     def write(self, data):
         if not self.serial.is_open:
@@ -166,24 +177,87 @@ class GatewaySerialRPC(object):
         LOG.debug("DUMP: \n%s", utils.hexdump(pkt))
         self.write(pkt)
 
+    def _fill(self, size, deadline):
+        """阻塞读取直到 _rbuf 至少 size 字节；超过 deadline 仍不足抛 RPCTimeoutError；
+        abort_check() 返回 True 时立即抛 RPCAbortedError（分片读保证及时检查）。"""
+        while len(self._rbuf) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RPCTimeoutError("串口读取超时")
+            if self.abort_check is not None and self.abort_check():
+                raise RPCAbortedError("读取已中止")
+            self.serial.timeout = min(remaining, self.READ_POLL_INTERVAL)
+            try:
+                if not self.serial.is_open:
+                    self.serial.open()
+                # 分片读：静默分片返回空字节继续轮询，不能走会抛 RPCTimeoutError 的 self.read()
+                self._rbuf += self.serial.read(size - len(self._rbuf))
+            finally:
+                self.serial.timeout = self.timeout
+
+    def _resync(self):
+        """帧头非法：丢弃字节直到下一个 magic（从索引 1 起查找，保证前进）。"""
+        idx = self._rbuf.find(self.MAGIC_BYTES, 1)
+        if idx < 0:
+            idx = len(self._rbuf) - 1 if self._rbuf.endswith(self.MAGIC_BYTES[:1]) else len(self._rbuf)
+        LOG.warning("serial resync: drop %d bytes", idx)
+        del self._rbuf[:idx]
+
+    def _pop_frame(self):
+        """从 _rbuf 解析并弹出一帧完整报文，返回 (RPCMessage, 原始帧字节)；数据不足返回 None；帧头非法则重同步后继续。"""
+        while True:
+            if len(self._rbuf) < self.HEADER_SIZE:
+                return None
+            try:
+                total = self.HEADER_SIZE + RPCMessage.detect_head(bytes(self._rbuf[:self.HEADER_SIZE]))[3] + 2
+            except RPCInvalidPktError:
+                self._resync()
+                continue
+            if len(self._rbuf) < total:
+                return None
+            frame = bytes(self._rbuf[:total])
+            del self._rbuf[:total]
+            return RPCMessage.from_pkt(frame), frame
+
     def read_message(self, timeout=5) -> RPCMessage:
-        header_size = 7
+        """阻塞读取下一帧非 PUB 报文（请求的应答）。期间的 CMD_DEVICE_REPORT_PUB 存入 _pending 由 poll() 取走。
+        单次调用总等待上限为 self.timeout（PUB 帧不会延长等待）；超时丢弃未成帧数据。"""
+        deadline = time.monotonic() + self.timeout
+        try:
+            while True:
+                got = self._pop_frame()
+                if got is None:
+                    if len(self._rbuf) < self.HEADER_SIZE:
+                        self._fill(self.HEADER_SIZE, deadline)
+                    else:
+                        self._fill(self.HEADER_SIZE + RPCMessage.detect_head(bytes(self._rbuf[:self.HEADER_SIZE]))[3] + 2, deadline)
+                    continue
+                msg, pkt = got
+                LOG.debug(f"read msg {RPCMsgType(msg.mtype).name}: {len(pkt)} bytes")
+                LOG.debug("DUMP: \n%s", utils.hexdump(pkt))
+                if msg.mtype == RPCMsgType.CMD_DEVICE_REPORT_PUB:
+                    self._pending.append(msg)
+                    continue
+                return msg
+        except (RPCTimeoutError, RPCAbortedError):
+            self._rbuf.clear()
+            raise
 
-        data = self.read(header_size)
-        _, _, mtype, payload_len = RPCMessage.detect_head(data)
-
-        remaining = payload_len + 2  # payload + crc(2)
-        rest = self.read(remaining)
-        if len(rest) < remaining:
-            total = header_size + len(rest)
-            expected = header_size + remaining
-            raise RPCIncompletePktError(f"Incomplete packet: expected {expected} bytes, got {total} bytes")
-
-        pkt = data + rest
-
-        LOG.debug(f"read msg {RPCMsgType(mtype).name}: {len(pkt)} bytes")
-        LOG.debug("DUMP: \n%s", utils.hexdump(pkt))
-        return RPCMessage.from_pkt(pkt)
+    def poll(self) -> List[RPCMessage]:
+        """非阻塞：取回 _pending 中的 PUB 帧，并读取串口缓冲区已到达字节解析成帧一并返回。
+        不完整帧留在 _rbuf 等待下次；串口未打开时不主动打开，只返回 _pending。"""
+        msgs = list(self._pending)
+        self._pending.clear()
+        if self.serial.is_open:
+            n = self.serial.in_waiting
+            if n > 0:
+                self._rbuf += self.serial.read(n)
+            while True:
+                got = self._pop_frame()
+                if got is None:
+                    break
+                msgs.append(got[0])
+        return msgs
 
 class PeerAddress:
     def __init__(self, peer_addr: Union[str, bytes]):
@@ -325,3 +399,22 @@ def build_config_set_msg(addr_list: List[PeerAddress], key, vtype, value) -> RPC
     elif vtype == ConfigValType.TYPE_BLOB:
         pb.write_bytes(value)
     return RPCMessage(mtype=RPCMsgType.CMD_DEVICE_CONFIG_SET_REQ, payload=pb.getvalue())
+
+def parse_device_report(payload: bytes) -> dict:
+    """解析 CMD_DEVICE_REPORT_PUB 负载 espnow_ex_device_report_t（14 字节，小端）：
+    addr[6] pos.g pos.x pos.y device_type device_state light_state light_duty radar_status。
+    负载不足 14 字节抛 RPCInvalidPktError。"""
+    if not payload or len(payload) < 14:
+        raise RPCInvalidPktError(f"Invalid device report: expected 14 bytes, got {len(payload) if payload else 0} bytes")
+    pb = ProtoBuffer(payload)
+    return {
+        "mac": str(PeerAddress(pb.read_bytes(6))),
+        "pos_g": pb.read_uint8(),
+        "pos_x": pb.read_uint8(),
+        "pos_y": pb.read_uint8(),
+        "device_type": pb.read_uint8(),
+        "device_state": pb.read_uint8(),
+        "light_state": pb.read_uint8(),
+        "light_duty": pb.read_uint8(),
+        "radar_status": pb.read_uint8(),
+    }

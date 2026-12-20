@@ -10,6 +10,10 @@ class RPCPktError(Exception):
 class RPCTimeoutError(Exception):
     pass
 
+class RPCAbortedError(Exception):
+    """阻塞读被外部协作取消（abort_check 返回 True）"""
+    pass
+
 class RPCInvalidPktError(RPCPktError):
     """无效包异常，当包的 magic 或其他字段不合法时抛出"""
     pass

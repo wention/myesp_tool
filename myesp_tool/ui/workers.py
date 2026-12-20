@@ -5,6 +5,7 @@ from datetime import datetime
 from PyQt5.QtCore import QThread, pyqtSignal as Signal
 
 from ..rpc.constants import RPCMsgType
+from ..rpc.exceptions import RPCAbortedError
 from ..rpc.protobuffer import ProtoBuffer
 from ..rpc.rpc import GatewaySerialRPC, RPCMessage, PeerAddress, build_upgrade_req_msg
 from ..rpc import utils
@@ -79,6 +80,7 @@ class OTAWorker(QThread):
         self.firmware_path = firmware_path
 
     def run(self):
+        self.rpc.abort_check = self.isInterruptionRequested
         try:
             rom_data = utils.load_file(self.firmware_path)
             sha256sum = utils.sha256sum(rom_data)
@@ -90,6 +92,9 @@ class OTAWorker(QThread):
             total = len(rom_data)
 
             while True:
+                if self.isInterruptionRequested():
+                    self.ota_error.emit("升级已取消")
+                    return
                 msg = self.rpc.read_message()
                 if msg.mtype == RPCMsgType.CMD_DEVICE_UPGRADE_DATA_REQ:
                     pb = ProtoBuffer(msg.payload)
@@ -119,9 +124,13 @@ class OTAWorker(QThread):
                 elif msg.mtype == RPCMsgType.CMD_ERROR:
                     self.ota_error.emit("设备报告升级错误")
                     break
+        except RPCAbortedError:
+            self.ota_error.emit("升级已取消")
         except Exception as e:
             LOG.exception(e)
             self.ota_error.emit(str(e))
+        finally:
+            self.rpc.abort_check = None
 
     @staticmethod
     def _calc_progress(transferred, total, start_time):

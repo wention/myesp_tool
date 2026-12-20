@@ -1,20 +1,23 @@
 import logging
+import serial
 import struct
 import time
 from io import BytesIO
 
-from PyQt5.QtCore import pyqtSlot as Slot, QSortFilterProxyModel
+from PyQt5.QtCore import pyqtSlot as Slot, QSortFilterProxyModel, QTimer
 from PyQt5.QtWidgets import QMainWindow, QFileDialog, QAbstractItemView, QLabel
 
 from .mainwindow_ui import Ui_MainWindow
 from .devicemodel import DeviceTableModel
+from .reportmodel import ReportTableModel
 from .workers import ScanWorker, OTAWorker
 from .appsettings import get_serial_config
 from .settingsdialog import SettingsDialog
 from ..utils import log_exception
+from ..rpc.exceptions import RPCPktError
 from ..rpc.protobuffer import ProtoBuffer
 from ..rpc.rpc import GatewaySerialRPC, RPCMessage, PeerAddress, build_light_ctl_msg, build_channel_set_msg, \
-    build_config_get_msg, build_config_set_msg, build_device_reboot_msg
+    build_config_get_msg, build_config_set_msg, build_device_reboot_msg, parse_device_report
 from ..rpc.constants import RPCMsgType, TARGET_BROADCAST, TARGET_BY_SELECT, TARGET_GROUP, TARGET_USB, \
     TARGET_LIGHT_GROUP, TARGET_GW_GROUP, CONFIG_NS_MAX_SIZE, CONFIG_KEY_MAX_SIZE, ConfigValType, LightState, \
     ESPNOW_CHANNEL_ALL, ESPNOW_CHANNEL_CURRENT, RadarLinkMode, RadarLinkModeOptions
@@ -110,6 +113,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.label_usb_debugger = QLabel("USB调试器: 未知")
         self.statusbar.addPermanentWidget(self.label_usb_debugger)
 
+        # 数据订阅
+        self.report_model = ReportTableModel(self)
+        self.reportListView.setModel(self.report_model)
+        self.reportListView.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._report_count = 0
+        self._report_timer = QTimer(self)
+        self._report_timer.setInterval(200)
+        self._report_timer.timeout.connect(self._on_report_poll)
+
         # 设备类型过滤
         self.edit_device_type_filter.currentIndexChanged.connect(self._on_device_type_filter_changed)
 
@@ -157,6 +169,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.label_usb_debugger.setText(f"USB调试器: {self._usb_debugger_mac}")
         else:
             self.label_usb_debugger.setText("USB调试器: 未知")
+
+    @staticmethod
+    def _join_worker(worker):
+        """阻塞等待工作线程真正退出。run() 返回后线程仍在收尾，此时丢弃引用会让 PyQt 析构
+        仍在运行的 QThread（qFatal 闪退），所以置 None 之前必须 wait()。"""
+        if worker is not None:
+            worker.wait()
 
     @Slot()
     @log_exception
@@ -232,6 +251,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if gw_addr:
                 self._usb_debugger_mac = gw_addr
                 self._update_usb_debugger_label()
+        self._join_worker(self._scan_worker)
         self._scan_worker = None
 
     @Slot(str)
@@ -242,6 +262,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.btn_scan.setText("扫描")
         self.btn_all_channel_scan.setText("全频道扫描")
         self.statusbar.showMessage(f"扫描错误: {err_msg}")
+        self._join_worker(self._scan_worker)
         self._scan_worker = None
 
     @Slot()
@@ -295,6 +316,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         n_ok = len(result["successed"])
         n_fail = len(result["unfinished"])
         self.statusbar.showMessage(f"烧录完成: 成功 {n_ok}, 失败 {n_fail}")
+        self._join_worker(self._ota_worker)
         self._ota_worker = None
 
     @Slot(str)
@@ -305,6 +327,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.btn_all_channel_scan.setEnabled(True)
         self.ota_status_label.setText("")
         self.statusbar.showMessage(f"烧录错误: {err_msg}")
+        self._join_worker(self._ota_worker)
         self._ota_worker = None
 
     @Slot(int, str, str)
@@ -771,9 +794,90 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def _on_settings(self):
         dlg = SettingsDialog(self)
         if dlg.exec_() == SettingsDialog.Accepted:
+            if self.btn_report_subscribe.isChecked():
+                self.btn_report_subscribe.setChecked(False)  # 触发 UNSUB，再关闭串口
             if self.gateway_rpc is not None:
                 if self.gateway_rpc.serial.is_open:
                     self.gateway_rpc.serial.close()
                 self.gateway_rpc = None
             self._serial_config = get_serial_config()
             self.statusbar.showMessage(f"设置已更新，串口: {self._serial_config['port']}")
+
+    @Slot(bool)
+    @log_exception
+    def on_btn_report_subscribe_toggled(self, checked):
+        """订阅按钮 — 开始/停止接收设备状态上报。SUB/UNSUB 网关无应答，不读回复。"""
+        if not checked:
+            self._stop_report_subscription()
+            return
+        try:
+            rpc = self._ensure_rpc()
+            rpc.poll()  # 丢弃订阅前缓冲区中残留的报文
+            rpc.write_message(RPCMessage(mtype=RPCMsgType.CMD_DEVICE_REPORT_SUB))
+        except Exception as e:
+            LOG.exception("订阅失败")
+            self.statusbar.showMessage(f"订阅失败: {e}")
+            self._reset_subscribe_button()
+            self.label_report_status.setText("未订阅")
+            return
+        self.btn_report_subscribe.setText("停止订阅")
+        self.label_report_status.setText("订阅中，等待设备上报...")
+        self._report_timer.start()
+
+    def _stop_report_subscription(self):
+        self._report_timer.stop()
+        if self.gateway_rpc is not None:
+            try:
+                self.gateway_rpc.write_message(RPCMessage(mtype=RPCMsgType.CMD_DEVICE_REPORT_UNSUB))
+            except Exception as e:
+                LOG.warning("发送取消订阅失败: %s", e)
+            self._on_report_poll()
+        self._reset_subscribe_button()
+        self.label_report_status.setText(f"未订阅，共接收 {self._report_count} 条上报")
+
+    def _reset_subscribe_button(self):
+        self.btn_report_subscribe.blockSignals(True)
+        self.btn_report_subscribe.setChecked(False)
+        self.btn_report_subscribe.blockSignals(False)
+        self.btn_report_subscribe.setText("开始订阅")
+
+    @Slot()
+    @log_exception
+    def _on_report_poll(self):
+        """QTimer 槽：非阻塞取回 PUB 帧并刷新订阅表。扫描/OTA 线程持有串口期间跳过（PUB 由 read_message 缓存，下次取回）。"""
+        rpc = self.gateway_rpc
+        if rpc is None or not rpc.serial.is_open:
+            return
+        if (self._scan_worker is not None and self._scan_worker.isRunning()) or \
+                (self._ota_worker is not None and self._ota_worker.isRunning()):
+            return
+        try:
+            msgs = rpc.poll()
+        except serial.SerialException as e:
+            self.statusbar.showMessage(f"串口读取失败: {e}")
+            self.btn_report_subscribe.setChecked(False)
+            return
+        for msg in msgs:
+            if msg.mtype != RPCMsgType.CMD_DEVICE_REPORT_PUB:
+                LOG.debug("忽略未请求的报文: type=%d", msg.mtype)
+                continue
+            try:
+                report = parse_device_report(msg.payload)
+            except RPCPktError as e:
+                LOG.warning("设备上报解析失败: %s", e)
+                continue
+            self.report_model.upsert(report)
+            self._report_count += 1
+        if self.btn_report_subscribe.isChecked():
+            self.label_report_status.setText(
+                f"订阅中，已接收 {self._report_count} 条，{self.report_model.rowCount()} 个设备")
+
+    def closeEvent(self, event):
+        if self.btn_report_subscribe.isChecked():
+            self.btn_report_subscribe.setChecked(False)
+        # 关窗时扫描/OTA 可能仍在运行：等线程退出，否则窗口析构会连带销毁运行中的 QThread
+        if self._ota_worker is not None and self._ota_worker.isRunning():
+            self._ota_worker.requestInterruption()  # OTA 在下一个分片边界尽快退出，不再等全程
+        self._join_worker(self._scan_worker)
+        self._join_worker(self._ota_worker)
+        super().closeEvent(event)
