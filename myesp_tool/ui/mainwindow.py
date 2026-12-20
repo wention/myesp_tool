@@ -4,7 +4,7 @@ import time
 from io import BytesIO
 
 from PyQt5.QtCore import pyqtSlot as Slot, QSortFilterProxyModel
-from PyQt5.QtWidgets import QMainWindow, QFileDialog, QAbstractItemView
+from PyQt5.QtWidgets import QMainWindow, QFileDialog, QAbstractItemView, QLabel
 
 from .mainwindow_ui import Ui_MainWindow
 from .devicemodel import DeviceTableModel
@@ -105,6 +105,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         self.ota_progress.setValue(0)
 
+        # USB 调试器（网关自身）MAC 状态栏标签
+        self._usb_debugger_mac = None
+        self.label_usb_debugger = QLabel("USB调试器: 未知")
+        self.statusbar.addPermanentWidget(self.label_usb_debugger)
+
         # 设备类型过滤
         self.edit_device_type_filter.currentIndexChanged.connect(self._on_device_type_filter_changed)
 
@@ -130,7 +135,28 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 stopbits=cfg["stopbits"],
                 timeout=cfg["timeout"],
             )
+            self._query_usb_debugger_mac()
         return self.gateway_rpc
+
+    def _query_usb_debugger_mac(self):
+        """查询网关自身 MAC（USB 调试器身份）。旧固件回 CMD_ERROR 或超时则保持未知，不影响调用方。"""
+        try:
+            self.gateway_rpc.write_message(RPCMessage(mtype=RPCMsgType.CMD_DEVICE_INFO_REQ))
+            msg = self.gateway_rpc.read_message()
+            if msg is not None and msg.mtype == RPCMsgType.CMD_DEVICE_INFO_REP \
+                    and msg.payload and len(msg.payload) >= 6:
+                self._usb_debugger_mac = str(PeerAddress(msg.payload[:6]))
+            else:
+                LOG.warning("USB debugger info query: unexpected reply %s", msg)
+        except Exception as e:
+            LOG.warning("USB debugger info query failed: %s", e)
+        self._update_usb_debugger_label()
+
+    def _update_usb_debugger_label(self):
+        if self._usb_debugger_mac:
+            self.label_usb_debugger.setText(f"USB调试器: {self._usb_debugger_mac}")
+        else:
+            self.label_usb_debugger.setText("USB调试器: 未知")
 
     @Slot()
     @log_exception
@@ -201,6 +227,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.btn_scan.setText("扫描")
         self.btn_all_channel_scan.setText("全频道扫描")
         self.statusbar.showMessage(f"扫描完成，发现 {self.device_model.rowCount()} 个设备")
+        if self._usb_debugger_mac is None and self.device_model.rowCount() > 0:
+            gw_addr = self.device_model.index(0, 8).data()
+            if gw_addr:
+                self._usb_debugger_mac = gw_addr
+                self._update_usb_debugger_label()
         self._scan_worker = None
 
     @Slot(str)
