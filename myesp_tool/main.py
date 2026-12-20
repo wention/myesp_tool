@@ -4,10 +4,12 @@ import sys
 from PyQt5.QtWidgets import QApplication
 
 from myesp_tool.ui.mainwindow import MainWindow
-from myesp_tool.utils import setup_file_logging
+from myesp_tool.utils import LOG_FORMAT, setup_file_logging
 
 
 def main():
+    logging.basicConfig(level=logging.DEBUG, format=LOG_FORMAT)
+
     app = QApplication(sys.argv)
     app.setOrganizationName("WETA")
     app.setApplicationName("MyESPTool")
@@ -19,6 +21,4 @@ def main():
     sys.exit(app.exec_())
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-
     main()

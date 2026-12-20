@@ -19,3 +19,13 @@ required-environments = [
 dev = [
     "pyinstaller>=6.19.0",
 ]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["myesp_tool*"]
+
+[project.scripts]
+myesp-tool = "myesp_tool.main:main"

@@ -12,7 +12,7 @@ from myesp_tool.rpc.protobuffer import ProtoBuffer
 LOG = logging.getLogger(__name__)
 
 from myesp_tool.rpc.constants import RPCMsgType
-from myesp_tool.rpc.rpc import GatewaySerialRPC, RPCMessage, PeerAddress, build_upgrade_req_msg
+from myesp_tool.rpc.rpc import GatewaySerialRPC, RPCMessage, PeerAddress, build_upgrade_req_msg, parse_device_report
 from myesp_tool.rpc.utils import hexdump
 
 def test_probe(rpc: GatewaySerialRPC):
@@ -27,30 +27,22 @@ def test_sub(rpc: GatewaySerialRPC):
     rpc.write_message(RPCMessage(mtype=RPCMsgType.CMD_DEVICE_REPORT_SUB))
 
     while True:
-        msg = rpc.read_message()
-        if msg.mtype == RPCMsgType.CMD_DEVICE_REPORT_PUB:
-            pb = ProtoBuffer(msg.payload)
-            addr = PeerAddress(pb.read_bytes(6))
-            pos_g = pb.read_uint8()
-            pos_x = pb.read_uint8()
-            pos_y = pb.read_uint8()
-            device_type = pb.read_uint8()
-            device_state = pb.read_uint8()
-            light_state = pb.read_uint8()
-            light_duty = pb.read_uint8()
-            radar_status = pb.read_uint8()
+        msgs = rpc.poll()
+        if not msgs:
+            time.sleep(0.2)
+            continue
 
+        for msg in msgs:
+            if msg.mtype != RPCMsgType.CMD_DEVICE_REPORT_PUB:
+                continue
+
+            report = parse_device_report(msg.payload)
             LOG.info("device report:")
-            LOG.info("    addr: %s", addr)
-            LOG.info("    pos: g=%d, x=%d, y=%d", pos_g, pos_x, pos_y)
-            LOG.info("    device_type: %s", device_type)
-            LOG.info("    device_state: %s", device_state)
-            LOG.info("    light_state: %s", light_state)
-            LOG.info("    light_duty: %s", light_duty)
-            LOG.info("    radar_status: %s", radar_status)
+            for k, v in report.items():
+                LOG.info("    %s: %s", k, v)
 
             rpc.write_message(RPCMessage(mtype=RPCMsgType.CMD_DEVICE_REPORT_UNSUB))
-            pass
+            return
 
 def test_ota(rpc: GatewaySerialRPC):
     rom_filename = "/home/wention/Work/myesp_app/build/myesp_app.bin"
