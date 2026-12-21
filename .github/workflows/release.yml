@@ -1,7 +1,17 @@
 name: Release
 
 on:
-  - push
+  push:
+    branches: [dev]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -17,6 +27,17 @@ jobs:
             os: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check tag matches project version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "tag v$tag != pyproject.toml version $version"
+            exit 1
+          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -40,6 +61,7 @@ jobs:
   release:
     name: Create Release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -47,29 +69,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           skip-decompress: true
-      - name: Display structure of downloaded files
-        run: ls -R
       - name: Compress files
-        run: ls | xargs -i zip -r {}.zip {}
+        run: ls | xargs -I{} zip -r {}.zip {}
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: "Nightly Build"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'nightly' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'Nightly Build' }}
           draft: false
-          prerelease: true
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          generate_release_notes: true
           files: |
             *.zip
-          body: |
-            ## 🚀 Nightly Build
-            
-            **Build Number:** ${{ github.run_number }}
-            **Commit:** ${{ github.sha }}
-            **Triggered by:** ${{ github.triggering_actor }}
-            
-            ### 📦 包含的固件
-            $(ls *.zip 2>/dev/null | sed 's/^/- /')
-            
-            > ⚠️ 这是自动构建的预览版本，请谨慎使用
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
