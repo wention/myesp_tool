@@ -71,6 +71,18 @@ jobs:
           skip-decompress: true
       - name: Compress files
         run: ls | xargs -I{} zip -r {}.zip {}
+      - name: Build nightly notes
+        id: notes
+        if: github.ref == 'refs/heads/dev'
+        run: |
+          {
+            echo "body<<NOTES_EOF"
+            echo "## 🚀 Nightly Build"
+            echo ""
+            echo "**Build:** #${{ github.run_number }}"
+            echo "**Commit:** ${{ github.sha }}"
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -78,6 +90,7 @@ jobs:
           name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'Nightly Build' }}
           draft: false
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          body: ${{ steps.notes.outputs.body }}
           generate_release_notes: true
           files: |
             *.zip
